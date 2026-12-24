@@ -87,6 +87,9 @@ type Client struct {
 	authToken      atomic.Pointer[string]
 	forceRelogin   atomic.Bool
 	sessionExpired atomic.Bool
+	syncCancelMu   sync.Mutex
+	syncCancel     context.CancelFunc
+	syncRestarted  bool
 	wg             sync.WaitGroup
 	closeOnce      sync.Once
 
@@ -225,6 +228,7 @@ func New(ctx context.Context, cred Credentials, h Handler, opts ...Option) (*Cli
 
 	c.wg.Go(c.syncLoop)
 	c.wg.Go(c.maintainPresence)
+	c.wg.Go(c.runSuspendWatchdog)
 
 	return c, nil
 }
@@ -462,25 +466,50 @@ func newSyncFilter() *mautrix.Filter {
 	}
 }
 
+func (c *Client) maybeForceRelogin() bool {
+	if !c.forceRelogin.Swap(false) || c.cred.Token != "" {
+		return false
+	}
+
+	err := c.relogin(c.ctx)
+	if err == nil {
+		return false
+	}
+
+	c.apiLogger.Errorf("reconnect: %s", err)
+
+	if errors.Is(err, ErrAuthExpired) {
+		c.handleSessionExpired(err)
+
+		return true
+	}
+
+	return false
+}
+
 func (c *Client) syncLoop() {
 	backoff := time.Second
 
 	for c.ctx.Err() == nil {
-		if c.forceRelogin.Swap(false) && c.cred.Token == "" {
-			err := c.relogin(c.ctx)
-			if err != nil {
-				c.apiLogger.Errorf("reconnect: %s", err)
-
-				if errors.Is(err, ErrAuthExpired) {
-					c.handleSessionExpired(err)
-
-					return
-				}
-			}
+		if c.maybeForceRelogin() {
+			return
 		}
 
-		err := c.mc.SyncWithContext(c.ctx)
-		if err == nil || c.ctx.Err() != nil {
+		syncCtx, cancelSync := c.beginSyncAttempt()
+		err := c.mc.SyncWithContext(syncCtx)
+		restarted := c.endSyncAttempt(cancelSync)
+
+		if c.ctx.Err() != nil {
+			return
+		}
+
+		if c.handleSuspendRestart(restarted, err) {
+			backoff = time.Second
+
+			continue
+		}
+
+		if err == nil {
 			continue
 		}
 
