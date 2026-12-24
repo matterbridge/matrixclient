@@ -254,6 +254,48 @@ func TestSyncLoopUnknownTokenDoesNotDoubleNotify(t *testing.T) {
 	}
 }
 
+func TestOnDisconnectLogoutDoesNotDeadlock(t *testing.T) {
+	var syncCalls atomic.Int32
+
+	srv := newSyncTestServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		if syncCalls.Add(1) == 1 {
+			_, _ = w.Write([]byte(`{"next_batch":"b1"}`))
+
+			return
+		}
+
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = w.Write([]byte(`{"errcode":"M_UNKNOWN","error":"bad gateway"}`))
+	})
+	defer srv.Close()
+
+	h := newSyncTestHandler()
+	clientReady := make(chan *Client, 1)
+	logoutDone := make(chan struct{})
+
+	c, err := New(t.Context(), Credentials{
+		Server: srv.URL,
+		Token:  "test-token",
+	}, h, WithOnDisconnect(func(error) {
+		cli := <-clientReady
+		cli.Logout()
+		close(logoutDone)
+	}))
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+
+	clientReady <- c
+
+	defer c.Logout()
+
+	select {
+	case <-logoutDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Logout inside onDisconnect deadlocked or timed out")
+	}
+}
+
 func TestJitterBackoff(t *testing.T) {
 	for _, edge := range []time.Duration{-time.Second, 0, 1} {
 		if got := jitterBackoff(edge); got != edge {

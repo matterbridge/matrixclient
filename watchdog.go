@@ -36,22 +36,17 @@ func (c *Client) endSyncAttempt(cancel context.CancelFunc) bool {
 	return restarted
 }
 
-func (c *Client) cancelActiveSync() bool {
+func (c *Client) claimActiveSyncCancel() context.CancelFunc {
 	c.syncCancelMu.Lock()
-	cancel := c.syncCancel
+	defer c.syncCancelMu.Unlock()
 
-	if cancel == nil || c.syncRestarted {
-		c.syncCancelMu.Unlock()
-
-		return false
+	if c.syncCancel == nil || c.syncRestarted {
+		return nil
 	}
 
 	c.syncRestarted = true
-	c.syncCancelMu.Unlock()
 
-	cancel()
-
-	return true
+	return c.syncCancel
 }
 
 func (c *Client) handleSuspendRestart(restarted bool, err error) bool {
@@ -107,7 +102,8 @@ func (c *Client) handleSuspendResume(ctx context.Context, wallDelta time.Duratio
 		return
 	}
 
-	if !c.cancelActiveSync() {
+	cancel := c.claimActiveSyncCancel()
+	if cancel == nil {
 		return
 	}
 
@@ -115,5 +111,8 @@ func (c *Client) handleSuspendResume(ctx context.Context, wallDelta time.Duratio
 		c.logger.Warnf("Matrix wall-clock jump detected (%s, system suspend/resume); restarting sync", wallDelta.Round(time.Second))
 	}
 
+	// Evict stale pooled sockets before canceling syncCtx so the immediately
+	// redialed /sync request never reuses a dead pre-sleep idle connection.
 	c.closeIdleConnections()
+	cancel()
 }

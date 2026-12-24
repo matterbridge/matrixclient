@@ -135,7 +135,24 @@ func (c *Client) notifyDisconnect(err error) {
 		return
 	}
 
-	go c.onDisconnect(err)
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+
+		c.onDisconnect(err)
+	}()
+
+	if c.ctx == nil {
+		<-done
+
+		return
+	}
+
+	select {
+	case <-done:
+	case <-c.ctx.Done():
+	}
 }
 
 func (c *Client) handleSyncLoopError(err error) (error, bool) {

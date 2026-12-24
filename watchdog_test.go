@@ -131,6 +131,20 @@ func waitSignal(t *testing.T, ch <-chan struct{}, label string) {
 	}
 }
 
+type orderedSyncTestHandler struct {
+	*syncTestHandler
+
+	onReconnect func()
+}
+
+func (h *orderedSyncTestHandler) OnReconnectInfo(info ReconnectInfo) {
+	if h.onReconnect != nil {
+		h.onReconnect()
+	}
+
+	h.syncTestHandler.OnReconnectInfo(info)
+}
+
 func TestSuspendWatchdogRestartsHungSync(t *testing.T) {
 	var syncCalls atomic.Int32
 
@@ -155,13 +169,36 @@ func TestSuspendWatchdogRestartsHungSync(t *testing.T) {
 	})
 	defer srv.Close()
 
-	h := newSyncTestHandler()
+	var (
+		orderMu sync.Mutex
+		order   []string
+	)
+
+	record := func(ev string) {
+		orderMu.Lock()
+
+		order = append(order, ev)
+
+		orderMu.Unlock()
+	}
+
+	baseHandler := newSyncTestHandler()
+	h := &orderedSyncTestHandler{
+		syncTestHandler: baseHandler,
+		onReconnect: func() {
+			record("reconnect")
+		},
+	}
 	discCh := make(chan error, 4)
 
 	c, err := New(t.Context(), Credentials{
 		Server: srv.URL,
 		Token:  "test-token",
 	}, h, WithOnDisconnect(func(err error) {
+		// Delay briefly to verify syncLoop waits for onDisconnect before redialing /sync.
+		time.Sleep(25 * time.Millisecond)
+		record("disconnect")
+
 		discCh <- err
 	}))
 	if err != nil {
@@ -170,7 +207,7 @@ func TestSuspendWatchdogRestartsHungSync(t *testing.T) {
 
 	defer c.Logout()
 
-	waitSignal(t, h.readyCh, "initial sync Ready")
+	waitSignal(t, baseHandler.readyCh, "initial sync Ready")
 	waitSignal(t, hungEntered, "hung /sync request")
 
 	// Simulate laptop wake after 2 minutes of sleep.
@@ -189,9 +226,19 @@ func TestSuspendWatchdogRestartsHungSync(t *testing.T) {
 
 	// The third /sync must be dialed immediately (no backoff delay) and trigger OnReconnectInfo.
 	select {
-	case <-h.reconnCh:
+	case <-baseHandler.reconnCh:
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for immediate recovery OnReconnectInfo")
+	}
+
+	orderMu.Lock()
+
+	gotOrder := append([]string(nil), order...)
+
+	orderMu.Unlock()
+
+	if len(gotOrder) != 2 || gotOrder[0] != "disconnect" || gotOrder[1] != "reconnect" {
+		t.Fatalf("expected [disconnect reconnect] ordering, got %v", gotOrder)
 	}
 
 	c.Logout()
