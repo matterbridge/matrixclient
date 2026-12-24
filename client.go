@@ -4,9 +4,7 @@ package matrixclient
 
 import (
 	"context"
-	"crypto/rand"
 	"errors"
-	"math/big"
 	"slices"
 	"strings"
 	"sync"
@@ -487,28 +485,25 @@ func (c *Client) syncLoop() {
 		}
 
 		// A sync that was healthy before failing starts over with a short backoff.
-		if c.connected.Swap(false) {
+		wasConnected := c.connected.Swap(false)
+		if wasConnected {
 			backoff = time.Second
 		}
 
 		c.apiLogger.Errorf("sync: %s", err)
 
-		if errors.Is(err, mautrix.MUnknownToken) {
-			reloginErr := c.relogin(c.ctx)
-			if reloginErr != nil {
-				c.apiLogger.Errorf("relogin: %s", reloginErr)
+		discErr, expired := c.handleSyncLoopError(err)
+		if expired {
+			return
+		}
 
-				if errors.Is(reloginErr, ErrAuthExpired) {
-					c.handleSessionExpired(reloginErr)
-
-					return
-				}
-			}
+		if wasConnected {
+			c.notifyDisconnect(discErr)
 		}
 
 		select {
 		case <-c.ctx.Done():
-		case <-time.After(backoff):
+		case <-time.After(jitterBackoff(backoff)):
 		}
 
 		backoff = min(backoff*2, maxSyncBackoff)
@@ -639,12 +634,7 @@ func (r *readySyncer) OnFailedSync(res *mautrix.RespSync, err error) (time.Durat
 		return 0, err
 	}
 
-	wait := min(time.Second<<min(r.failures, 5), maxSyncRetryWait)
-
-	jitter, randomErr := rand.Int(rand.Reader, big.NewInt(int64(wait/2)+1))
-	if randomErr == nil {
-		wait += time.Duration(jitter.Int64())
-	}
+	wait := jitterBackoff(min(time.Second<<min(r.failures, 5), maxSyncRetryWait))
 
 	r.failures++
 
