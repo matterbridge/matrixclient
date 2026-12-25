@@ -40,9 +40,21 @@ func TestGetCachedRoomName(t *testing.T) {
 					"@alice:example.org": {},
 				},
 			},
+			"!unnamed-heroes-overflow:example.org": {
+				ID: "!unnamed-heroes-overflow:example.org",
+				Members: map[id.UserID]*User{
+					"@me:example.org":    {},
+					"@alice:example.org": {},
+					"@bob:example.org":   {},
+					"@carol:example.org": {},
+					"@dave:example.org":  {},
+				},
+				heroes: []id.UserID{"@dave:example.org", "@carol:example.org", "@bob:example.org"},
+			},
 			"!unnamed-empty:example.org": {
 				ID: "!unnamed-empty:example.org",
 			},
+			"!nil-entry:example.org": nil,
 			"!invited:example.org": {
 				ID:   "!invited:example.org",
 				Name: "#invited-room",
@@ -54,6 +66,9 @@ func TestGetCachedRoomName(t *testing.T) {
 		},
 		users: map[id.UserID]*User{
 			"@alice:example.org": {MemberEventContent: &event.MemberEventContent{Displayname: "Alice"}},
+			"@bob:example.org":   {MemberEventContent: &event.MemberEventContent{Displayname: "Bob"}},
+			"@carol:example.org": {MemberEventContent: &event.MemberEventContent{Displayname: "Carol"}},
+			"@dave:example.org":  {MemberEventContent: &event.MemberEventContent{Displayname: "Dave"}},
 		},
 		invitations: map[id.RoomID]Invitation{
 			"!invited:example.org": {},
@@ -71,12 +86,14 @@ func TestGetCachedRoomName(t *testing.T) {
 	}{
 		{name: "empty roomID", roomID: "", wantName: "", wantOK: false},
 		{name: "unknown room", roomID: "!missing:example.org", wantName: "", wantOK: false},
+		{name: "nil channel entry", roomID: "!nil-entry:example.org", wantName: "", wantOK: false},
 		{name: "invited room excluded", roomID: "!invited:example.org", wantName: "", wantOK: false},
 		{name: "left room excluded", roomID: "!left:example.org", wantName: "", wantOK: false},
 		{name: "local canonical alias strips default provider", roomID: "!alias-local:example.org", wantName: "#alerts", wantOK: true},
 		{name: "remote canonical alias converts colon", roomID: "!alias-remote:example.org", wantName: "#alerts/other.org", wantOK: true},
 		{name: "named room converts colon", roomID: "!named:example.org", wantName: "#ops/prod", wantOK: true},
 		{name: "unnamed room uses member label", roomID: "!unnamed-members:example.org", wantName: "#Alice", wantOK: true},
+		{name: "unnamed room prefers heroes and adds overflow", roomID: "!unnamed-heroes-overflow:example.org", wantName: "#Dave-Carol-Bob+1", wantOK: true},
 		{name: "unnamed empty room uses short ID", roomID: "!unnamed-empty:example.org", wantName: "#unnamed-unnamed-", wantOK: true},
 	}
 
@@ -89,9 +106,26 @@ func TestGetCachedRoomName(t *testing.T) {
 		})
 	}
 
+	// Verify nil mautrix client is handled safely when resolving member-based room names.
+	noMC := &Client{
+		channels: map[id.RoomID]*Channel{
+			"!unnamed-nomc:example.org": {
+				ID: "!unnamed-nomc:example.org",
+				Members: map[id.UserID]*User{
+					"@alice:example.org": {},
+				},
+			},
+		},
+	}
+
+	gotName, gotOK := noMC.GetCachedRoomName("!unnamed-nomc:example.org")
+	if !gotOK || gotName != "#alice" {
+		t.Fatalf("GetCachedRoomName with nil mc = (%q, %v), want (%q, true)", gotName, gotOK, "#alice")
+	}
+
 	// Verify GetCachedRoomName is strictly side-effect-free on unnamed rooms:
 	// no listing/reporting state mutation and no background healRoomName goroutine.
-	for _, roomID := range []id.RoomID{"!unnamed-members:example.org", "!unnamed-empty:example.org"} {
+	for _, roomID := range []id.RoomID{"!unnamed-members:example.org", "!unnamed-heroes-overflow:example.org", "!unnamed-empty:example.org"} {
 		ch := c.channels[roomID]
 		if ch.listedAsChannel || ch.reportedName != "" || ch.droppedAsDirect {
 			t.Fatalf("GetCachedRoomName(%q) mutated channel state: listed=%v reported=%q dropped=%v",
@@ -108,47 +142,77 @@ func TestGetCachedRoomNameConcurrent(t *testing.T) {
 	t.Parallel()
 
 	roomID := id.RoomID("!concurrent:example.org")
+	toggleID := id.RoomID("!toggle:example.org")
 	ch := &Channel{
 		ID:   roomID,
 		Name: "#ops",
 	}
+	toggleCh := &Channel{
+		ID: toggleID,
+		Members: map[id.UserID]*User{
+			"@alice:example.org": {},
+		},
+	}
 	c := &Client{
-		channels: map[id.RoomID]*Channel{roomID: ch},
+		channels: map[id.RoomID]*Channel{
+			roomID:   ch,
+			toggleID: toggleCh,
+		},
+		users: map[id.UserID]*User{
+			"@alice:example.org": {MemberEventContent: &event.MemberEventContent{Displayname: "Alice"}},
+		},
+		leftRooms: make(map[id.RoomID]struct{}),
 	}
 
 	var wg sync.WaitGroup
 
 	for range 4 {
-		wg.Add(1)
-
-		go func() {
-			defer wg.Done()
-
+		wg.Go(func() {
 			for range 200 {
 				name, ok := c.GetCachedRoomName(roomID)
 				if !ok || (name != "#ops" && name != "#ops-renamed") {
 					t.Errorf("unexpected cached room name (%q, %v)", name, ok)
 					return
 				}
+
+				toggleName, toggleOK := c.GetCachedRoomName(toggleID)
+				if toggleOK && toggleName != "#Alice" && toggleName != "#Alice2" {
+					t.Errorf("unexpected toggled room name (%q, %v)", toggleName, toggleOK)
+					return
+				}
 			}
-		}()
+		})
 	}
 
-	wg.Add(1)
+	roomNames := [2]string{"#ops-renamed", "#ops"}
 
-	go func() {
-		defer wg.Done()
-
+	wg.Go(func() {
 		for i := range 200 {
 			ch.Lock()
-			if i%2 == 0 {
-				ch.Name = "#ops-renamed"
-			} else {
-				ch.Name = "#ops"
-			}
+			ch.Name = roomNames[i%2]
 			ch.Unlock()
 		}
-	}()
+	})
+
+	aliceUsers := [2]*User{
+		{MemberEventContent: &event.MemberEventContent{Displayname: "Alice2"}},
+		{MemberEventContent: &event.MemberEventContent{Displayname: "Alice"}},
+	}
+
+	wg.Go(func() {
+		for i := range 200 {
+			c.Lock()
+
+			if i%2 == 0 {
+				c.leftRooms[toggleID] = struct{}{}
+			} else {
+				delete(c.leftRooms, toggleID)
+			}
+
+			c.users["@alice:example.org"] = aliceUsers[i%2]
+			c.Unlock()
+		}
+	})
 
 	wg.Wait()
 }
