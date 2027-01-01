@@ -101,6 +101,7 @@ type Client struct {
 	watchdogResetSeq     atomic.Uint64
 	watchdogClock        func() time.Time
 	ownDeviceConfirmMu   sync.Mutex
+	ownDeviceConfirmGen  uint64
 	ownDeviceConfirmedID id.DeviceID
 	ownDeviceConfirmedAt time.Time
 	wg                   sync.WaitGroup
@@ -833,9 +834,11 @@ func (c *Client) Fingerprint() string {
 // revocation done elsewhere is only reflected once sync has stored it. It is
 // false when end-to-end encryption is disabled or the account has no
 // cross-signing.
-// When encryption is enabled, a read-only server request first confirms our
-// device still exists, so connectivity is required. A non-nil error, including
-// a network error, a missing device or an authentication failure, means the
+// When encryption is enabled, a read-only server request confirms our device
+// still exists (reusing a confirmation recorded within the last minute from
+// login or a prior check, invalidated on logout, relogin, or session expiry),
+// so connectivity is required when uncached. A non-nil error, including a
+// network error, a missing device or an authentication failure, means the
 // state could not be determined, which is not the same as unverified.
 func (c *Client) DeviceVerified(ctx context.Context) (bool, error) {
 	if p, ok := c.crypto.(ConfirmingDeviceVerifier); ok {

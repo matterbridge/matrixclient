@@ -66,38 +66,57 @@ func (c *Client) applyDeviceName(ctx context.Context) {
 		return
 	}
 
+	gen := c.ownDeviceConfirmGeneration()
+
 	info, err := c.mc.GetDeviceInfo(ctx, c.mc.DeviceID)
 	if err == nil {
-		c.noteOwnDeviceConfirmed(c.mc.DeviceID)
+		c.noteOwnDeviceConfirmed(c.mc.DeviceID, gen)
 
 		if info.DisplayName == c.cred.DeviceName {
 			return
 		}
 	}
 
+	gen = c.ownDeviceConfirmGeneration()
+
 	err = c.mc.SetDeviceInfo(ctx, c.mc.DeviceID, &mautrix.ReqDeviceInfo{DisplayName: c.cred.DeviceName})
 	if err != nil {
+		if errors.Is(err, mautrix.MUnknownToken) || errors.Is(err, mautrix.MNotFound) {
+			c.clearOwnDeviceConfirmed()
+		}
+
 		c.logger.Warnf("could not set device name: %s", err)
 
 		return
 	}
 
-	c.noteOwnDeviceConfirmed(c.mc.DeviceID)
+	c.noteOwnDeviceConfirmed(c.mc.DeviceID, gen)
 }
 
-func (c *Client) noteOwnDeviceConfirmed(deviceID id.DeviceID) {
+func (c *Client) ownDeviceConfirmGeneration() uint64 {
+	c.ownDeviceConfirmMu.Lock()
+	gen := c.ownDeviceConfirmGen
+	c.ownDeviceConfirmMu.Unlock()
+
+	return gen
+}
+
+func (c *Client) noteOwnDeviceConfirmed(deviceID id.DeviceID, expectedGen uint64) {
 	if deviceID == "" {
 		return
 	}
 
 	c.ownDeviceConfirmMu.Lock()
-	c.ownDeviceConfirmedID = deviceID
-	c.ownDeviceConfirmedAt = c.watchdogNow().Round(0)
+	if c.ownDeviceConfirmGen == expectedGen && !c.sessionExpired.Load() {
+		c.ownDeviceConfirmedID = deviceID
+		c.ownDeviceConfirmedAt = c.watchdogNow().Round(0)
+	}
 	c.ownDeviceConfirmMu.Unlock()
 }
 
 func (c *Client) clearOwnDeviceConfirmed() {
 	c.ownDeviceConfirmMu.Lock()
+	c.ownDeviceConfirmGen++
 	c.ownDeviceConfirmedID = ""
 	c.ownDeviceConfirmedAt = time.Time{}
 	c.ownDeviceConfirmMu.Unlock()
@@ -112,6 +131,7 @@ func (c *Client) confirmOwnDevice(ctx context.Context) error {
 	now := c.watchdogNow().Round(0)
 
 	c.ownDeviceConfirmMu.Lock()
+	gen := c.ownDeviceConfirmGen
 	elapsed := now.Sub(c.ownDeviceConfirmedAt)
 	fresh := c.ownDeviceConfirmedID == deviceID &&
 		!c.ownDeviceConfirmedAt.IsZero() &&
@@ -130,7 +150,7 @@ func (c *Client) confirmOwnDevice(ctx context.Context) error {
 		return fmt.Errorf("get own device %s from server: %w", deviceID, err)
 	}
 
-	c.noteOwnDeviceConfirmed(deviceID)
+	c.noteOwnDeviceConfirmed(deviceID, gen)
 
 	return nil
 }
