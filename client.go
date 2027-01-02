@@ -1056,7 +1056,10 @@ func (c *Client) Rooms() []RoomInfo {
 		ch.Unlock()
 
 		if unresolved {
-			c.logger.Debugf("room %s has no name or alias, listing it as %s", roomID, c.redactUser(display))
+			if c.debugEnabled() {
+				c.logger.Debugf("room %s has no name or alias, listing it as %s", roomID, c.redactUser(display))
+			}
+
 			c.healRoomName(c.ctx, roomID, ch)
 		}
 
@@ -1647,7 +1650,9 @@ func (c *Client) decryptEvent(ctx context.Context, ev *event.Event) (*event.Even
 
 	dec, err := c.crypto.Decrypt(ctx, ev)
 	if err != nil {
-		c.logger.Debugf("failed to decrypt event %s in %s (%s): %s", ev.ID, c.redactRoomLabel(ev.RoomID), ev.RoomID, c.redactErr(err))
+		if c.debugEnabled() {
+			c.logger.Debugf("failed to decrypt event %s in %s (%s): %s", ev.ID, c.redactRoomLabel(ev.RoomID), ev.RoomID, c.redactErr(err))
+		}
 
 		return nil, err
 	}

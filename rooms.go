@@ -80,7 +80,10 @@ func (c *Client) Room(roomID id.RoomID) (RoomInfo, bool) {
 	ch.Unlock()
 
 	if unresolved {
-		c.logger.Debugf("room %s has no name or alias, listing it as %s", roomID, c.redactUser(display))
+		if c.debugEnabled() {
+			c.logger.Debugf("room %s has no name or alias, listing it as %s", roomID, c.redactUser(display))
+		}
+
 		c.healRoomName(c.ctx, roomID, ch)
 	}
 

@@ -180,15 +180,15 @@ func (t *apiLogTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		t.stats.recordHTTP(rawDuration, resp, err)
 	}
 
-	level := redactLevelFromAtomic(t.redactLogs)
-	logPath := redactMatrixAPIPath(level, req.URL.Path)
-
 	if err != nil {
 		if isSync {
 			t.syncFailed.Store(true)
 		}
 
-		t.logger.Warnf("%s %s: %s (%s)", req.Method, logPath, redactErrValue(level, err), rawDuration.Round(time.Millisecond))
+		if entryEnabled(t.logger, logrus.WarnLevel) {
+			level := redactLevelFromAtomic(t.redactLogs)
+			t.logger.Warnf("%s %s: %s (%s)", req.Method, matrixLogPath(req, level), redactErrValue(level, err), rawDuration.Round(time.Millisecond))
+		}
 
 		return resp, &timedError{
 			err:      err,
@@ -206,37 +206,9 @@ func (t *apiLogTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 
 	// Only wrap sync responses to measure body download and JSON decode times.
 	// For recurring syncs, only wrap if trace logging is active.
-	traceEnabled := t.logger != nil && t.logger.Logger.IsLevelEnabled(logrus.TraceLevel)
+	traceEnabled := entryEnabled(t.logger, logrus.TraceLevel)
 	if isSync && resp.StatusCode == http.StatusOK && resp.Body != nil && (isInitialSync || traceEnabled) {
-		bodyStart := time.Now()
-
-		resp.Body = &timedBody{
-			ReadCloser: resp.Body,
-			start:      bodyStart,
-			onClose: func(bytes int64, readTime, decodeTime, totalTime time.Duration) {
-				if isInitialSync {
-					t.logger.Warnf("%s %s (initial sync body): %s in %s (download: %s, decode: %s)",
-						req.Method,
-						req.URL.Path,
-						formatBytes(bytes),
-						totalTime.Round(time.Millisecond),
-						readTime.Round(time.Millisecond),
-						decodeTime.Round(time.Millisecond),
-					)
-
-					return
-				}
-
-				t.logger.Tracef("%s %s body: %s in %s (download: %s, decode: %s)",
-					req.Method,
-					req.URL.Path,
-					formatBytes(bytes),
-					totalTime.Round(time.Millisecond),
-					readTime.Round(time.Millisecond),
-					decodeTime.Round(time.Millisecond),
-				)
-			},
-		}
+		t.wrapSyncBody(req, resp, isInitialSync)
 	}
 
 	// Only the path is logged, the query string can carry credentials.
@@ -245,35 +217,98 @@ func (t *apiLogTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 			t.syncFailed.Store(true)
 		}
 
-		t.logger.Warnf("%s %s: %d (%s)", req.Method, logPath, resp.StatusCode, duration)
+		if entryEnabled(t.logger, logrus.WarnLevel) {
+			level := redactLevelFromAtomic(t.redactLogs)
+			t.logger.Warnf("%s %s: %d (%s)", req.Method, matrixLogPath(req, level), resp.StatusCode, duration)
+		}
 
 		return resp, nil
 	}
 
-	// Like matterclient, "warn" shows the API calls. The /sync long poll runs
-	// continuously and would flood that level, so it is only logged at trace
-	// after the initial sync completes.
 	if isSync {
-		if isInitialSync && resp.StatusCode == http.StatusOK {
-			t.initialSynced.Store(true)
-
-			t.logger.Warnf("%s %s (initial sync headers): %d (%s)", req.Method, logPath, resp.StatusCode, duration)
-
-			return resp, nil
-		}
-
-		if t.syncFailed.Swap(false) && resp.StatusCode == http.StatusOK {
-			t.logger.Infof("%s %s: %d (%s)", req.Method, logPath, resp.StatusCode, duration)
-
-			return resp, nil
-		}
-
-		t.logger.Tracef("%s %s: %d (%s)", req.Method, logPath, resp.StatusCode, duration)
+		t.logSyncResponse(req, resp, isInitialSync, traceEnabled, duration)
 
 		return resp, nil
 	}
 
-	t.logger.Warnf("%s %s: %d (%s)", req.Method, logPath, resp.StatusCode, duration)
+	if entryEnabled(t.logger, logrus.WarnLevel) {
+		level := redactLevelFromAtomic(t.redactLogs)
+		t.logger.Warnf("%s %s: %d (%s)", req.Method, matrixLogPath(req, level), resp.StatusCode, duration)
+	}
 
 	return resp, nil
+}
+
+func (t *apiLogTransport) wrapSyncBody(req *http.Request, resp *http.Response, isInitialSync bool) {
+	bodyStart := time.Now()
+
+	resp.Body = &timedBody{
+		ReadCloser: resp.Body,
+		start:      bodyStart,
+		onClose: func(bytes int64, readTime, decodeTime, totalTime time.Duration) {
+			if isInitialSync {
+				if entryEnabled(t.logger, logrus.WarnLevel) {
+					t.logger.Warnf("%s %s (initial sync body): %s in %s (download: %s, decode: %s)",
+						req.Method,
+						req.URL.Path,
+						formatBytes(bytes),
+						totalTime.Round(time.Millisecond),
+						readTime.Round(time.Millisecond),
+						decodeTime.Round(time.Millisecond),
+					)
+				}
+
+				return
+			}
+
+			if entryEnabled(t.logger, logrus.TraceLevel) {
+				t.logger.Tracef("%s %s body: %s in %s (download: %s, decode: %s)",
+					req.Method,
+					req.URL.Path,
+					formatBytes(bytes),
+					totalTime.Round(time.Millisecond),
+					readTime.Round(time.Millisecond),
+					decodeTime.Round(time.Millisecond),
+				)
+			}
+		},
+	}
+}
+
+// Like matterclient, "warn" shows the API calls. The /sync long poll runs
+// continuously and would flood that level, so it is only logged at trace
+// after the initial sync completes.
+func (t *apiLogTransport) logSyncResponse(req *http.Request, resp *http.Response, isInitialSync, traceEnabled bool, duration time.Duration) {
+	if isInitialSync && resp.StatusCode == http.StatusOK {
+		t.initialSynced.Store(true)
+
+		if entryEnabled(t.logger, logrus.WarnLevel) {
+			level := redactLevelFromAtomic(t.redactLogs)
+			t.logger.Warnf("%s %s (initial sync headers): %d (%s)", req.Method, matrixLogPath(req, level), resp.StatusCode, duration)
+		}
+
+		return
+	}
+
+	if t.syncFailed.Swap(false) && resp.StatusCode == http.StatusOK {
+		if entryEnabled(t.logger, logrus.InfoLevel) {
+			level := redactLevelFromAtomic(t.redactLogs)
+			t.logger.Infof("%s %s: %d (%s)", req.Method, matrixLogPath(req, level), resp.StatusCode, duration)
+		}
+
+		return
+	}
+
+	if traceEnabled {
+		level := redactLevelFromAtomic(t.redactLogs)
+		t.logger.Tracef("%s %s: %d (%s)", req.Method, matrixLogPath(req, level), resp.StatusCode, duration)
+	}
+}
+
+func matrixLogPath(req *http.Request, level int32) string {
+	if req == nil || req.URL == nil {
+		return ""
+	}
+
+	return redactMatrixAPIPath(level, req.URL.EscapedPath())
 }
