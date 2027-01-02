@@ -99,6 +99,7 @@ type apiLogTransport struct {
 	syncFailed    atomic.Bool
 	syncDuration  *atomic.Int64
 	authToken     *atomic.Pointer[string]
+	redactLogs    *atomic.Int32
 	stats         *apiStatsCounters
 }
 
@@ -123,6 +124,14 @@ func newAPILogTransport(next http.RoundTripper, logger *logrus.Entry, syncDurati
 func withAPIStats(rt http.RoundTripper, stats *apiStatsCounters) http.RoundTripper {
 	if t, ok := rt.(*apiLogTransport); ok {
 		t.stats = stats
+	}
+
+	return rt
+}
+
+func withRedactLogs(rt http.RoundTripper, redactLogs *atomic.Int32) http.RoundTripper {
+	if t, ok := rt.(*apiLogTransport); ok {
+		t.redactLogs = redactLogs
 	}
 
 	return rt
@@ -171,12 +180,15 @@ func (t *apiLogTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		t.stats.recordHTTP(rawDuration, resp, err)
 	}
 
+	level := redactLevelFromAtomic(t.redactLogs)
+	logPath := redactMatrixAPIPath(level, req.URL.Path)
+
 	if err != nil {
 		if isSync {
 			t.syncFailed.Store(true)
 		}
 
-		t.logger.Warnf("%s %s: %s (%s)", req.Method, req.URL.Path, err, rawDuration.Round(time.Millisecond))
+		t.logger.Warnf("%s %s: %s (%s)", req.Method, logPath, redactErrValue(level, err), rawDuration.Round(time.Millisecond))
 
 		return resp, &timedError{
 			err:      err,
@@ -233,7 +245,7 @@ func (t *apiLogTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 			t.syncFailed.Store(true)
 		}
 
-		t.logger.Warnf("%s %s: %d (%s)", req.Method, req.URL.Path, resp.StatusCode, duration)
+		t.logger.Warnf("%s %s: %d (%s)", req.Method, logPath, resp.StatusCode, duration)
 
 		return resp, nil
 	}
@@ -245,23 +257,23 @@ func (t *apiLogTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		if isInitialSync && resp.StatusCode == http.StatusOK {
 			t.initialSynced.Store(true)
 
-			t.logger.Warnf("%s %s (initial sync headers): %d (%s)", req.Method, req.URL.Path, resp.StatusCode, duration)
+			t.logger.Warnf("%s %s (initial sync headers): %d (%s)", req.Method, logPath, resp.StatusCode, duration)
 
 			return resp, nil
 		}
 
 		if t.syncFailed.Swap(false) && resp.StatusCode == http.StatusOK {
-			t.logger.Infof("%s %s: %d (%s)", req.Method, req.URL.Path, resp.StatusCode, duration)
+			t.logger.Infof("%s %s: %d (%s)", req.Method, logPath, resp.StatusCode, duration)
 
 			return resp, nil
 		}
 
-		t.logger.Tracef("%s %s: %d (%s)", req.Method, req.URL.Path, resp.StatusCode, duration)
+		t.logger.Tracef("%s %s: %d (%s)", req.Method, logPath, resp.StatusCode, duration)
 
 		return resp, nil
 	}
 
-	t.logger.Warnf("%s %s: %d (%s)", req.Method, req.URL.Path, resp.StatusCode, duration)
+	t.logger.Warnf("%s %s: %d (%s)", req.Method, logPath, resp.StatusCode, duration)
 
 	return resp, nil
 }

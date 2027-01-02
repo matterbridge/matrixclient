@@ -259,7 +259,7 @@ func (c *Client) ResolveRoomName(ctx context.Context, roomID id.RoomID) string {
 	if unresolved {
 		err := c.RefreshRoomName(ctx, roomID)
 		if err != nil {
-			c.logger.Debugf("resolving name of %s: %s", roomID, err)
+			c.logger.Debugf("resolving name of %s: %s", roomID, c.redactErr(err))
 			// The healer outlives the short deadline of the caller, so it follows the client instead.
 			c.healRoomName(c.ctx, roomID, ch) //nolint:contextcheck
 		}
